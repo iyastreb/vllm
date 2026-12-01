@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
+import os
 import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Sequence
@@ -67,6 +69,32 @@ if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
 
 EOS_TOKEN_ID = 50256
+
+
+class FakeNixlCompletionMonitor:
+    """Fake of NIXL's completion monitor: a test ends transfers with `finish()`."""
+
+    def __init__(self, agent=None):
+        self._rfd, self._wfd = os.pipe()
+        os.set_blocking(self._rfd, False)
+        self._finished: list[tuple[Any, str]] = []
+
+    def __del__(self):
+        os.close(self._rfd)
+        os.close(self._wfd)
+
+    def fd(self) -> int:
+        return self._rfd
+
+    def finish(self, handle, state: str = "DONE") -> None:
+        self._finished.append((handle, state))
+        os.write(self._wfd, b"\0")
+
+    def wait_any(self, timeout_ms: int = -1) -> list[tuple[Any, str]]:
+        with contextlib.suppress(BlockingIOError):
+            os.read(self._rfd, 4096)
+        finished, self._finished = self._finished, []
+        return finished
 
 
 def create_mock_connector() -> Mock:

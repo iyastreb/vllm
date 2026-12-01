@@ -5,21 +5,25 @@
 A dedicated `nixl-push-writer` thread owns all push-related NIXL ops:
 calls `get_new_notifs` (routing PUSH_REG internally; HB / completion
 notifs are forwarded to the engine main thread), sends PUSH_REG via
-`send_notif`, matches D registrations with P finished blocks, and
-issues WRITE transfers via `make_prepped_xfer` / `transfer`.
+`send_notif`, matches D registrations with P finished blocks, issues
+WRITE transfers via `make_prepped_xfer` / `transfer`, and releases them
+as the NIXL completion monitor they are posted with reports them finished.
 
 The engine main thread feeds the writer through queues:
 `_reg_send_inbox` (D-side regs to send), `_finished_blocks_inbox`
-(P-side blocks from metadata) and `_pending_completion_notifs`
-(non-PUSH_REG notifs forwarded back for HB / completion accounting).
+(P-side blocks from metadata), `_pending_completion_notifs`
+(non-PUSH_REG notifs forwarded back for HB / completion accounting)
+and `_finished_pushes` (requests whose WRITEs ended, forwarded back).
 The handshake-completion callback feeds `_deferred_push_inbox` with
 matched pushes whose P→D handshake has finished so the writer can
 (re-)issue the WRITE without ever blocking on the network.
 
-Wake model: the writer self-polls every
-`_PUSH_WRITER_POLL_INTERVAL_MS` only while it has unmatched
-`_push_finished_blocks` (i.e. P-side blocks waiting for a D PUSH_REG
-notif that has no other wake source). All other progress is
+Wake model: the writer sleeps in `poll()` on `_push_writer_wake` and on
+the completion monitor's descriptor, which becomes readable when a WRITE
+finishes. It self-polls every `_PUSH_WRITER_POLL_INTERVAL_MS` only while
+it has unmatched `_push_finished_blocks` (i.e. P-side blocks waiting for
+a D PUSH_REG notif that has no other wake source) or a finished WRITE
+whose release failed. All other progress is
 event-driven: the engine main thread sets `_push_writer_wake` from
 `start_load_kv` (when handing it new work) and from `get_finished`
 (so each engine step gives the writer a chance to drain NIXL notifs);
@@ -31,7 +35,10 @@ the writer drops any leftover `_push_finished_blocks` /
 `_pending_d_registrations` and stops self-polling.
 """
 
+import contextlib
+import os
 import queue
+import select
 import threading
 import time
 from collections import defaultdict
@@ -45,6 +52,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
 )
@@ -63,6 +71,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
     _is_attention_spec,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import get_base_request_id
+from vllm.distributed.nixl_utils import nixl_completion_monitor
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
@@ -82,6 +91,35 @@ _PUSH_WRITER_POLL_INTERVAL_MS = 1.0
 _HELD_LEASE_WARNING_INTERVAL_S = 30.0
 
 
+class _FdEvent:
+    """A `threading.Event` that `poll()` can wait for with other descriptors."""
+
+    def __init__(self) -> None:
+        self._rfd, self._wfd = os.pipe()
+        os.set_blocking(self._rfd, False)
+        os.set_blocking(self._wfd, False)
+
+    def __del__(self) -> None:
+        for fd in (self._rfd, self._wfd):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    def fileno(self) -> int:
+        return self._rfd
+
+    def set(self) -> None:
+        # A full pipe is already readable.
+        with contextlib.suppress(BlockingIOError):
+            os.write(self._wfd, b"\0")
+
+    def is_set(self) -> bool:
+        return bool(select.select([self._rfd], [], [], 0)[0])
+
+    def clear(self) -> None:
+        with contextlib.suppress(BlockingIOError):
+            os.read(self._rfd, 1 << 16)
+
+
 class NixlPushConnectorWorker(NixlBaseConnectorWorker):
     """Push-specific (WRITE) worker logic. See module docstring."""
 
@@ -99,16 +137,25 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         engine_id: str,
         kv_cache_config: "KVCacheConfig",
     ):
+        if nixl_completion_monitor is None:
+            raise RuntimeError("NIXL completion monitors are not available")
         super().__init__(vllm_config, engine_id, kv_cache_config)
 
         # Heartbeat handshakes to a PP-sharded producer must be notif-only,
         # like the PUSH_REG path.
         self._hb_handshake_notif_only = True
 
+        # Reports the WRITEs posted with it as they finish. The writer thread
+        # alone posts, waits for and releases them.
+        self._xfer_monitor = nixl_completion_monitor(self.nixl_wrapper)
+        # Writer-owned: finished WRITEs ("DONE" or "ERR") not yet popped from
+        # their request. One whose release failed stays here as "ERR".
+        self._finished_writes: dict[TransferHandle, str] = {}
+
         # Push-specific state.
         # P-side: outgoing WRITE handles awaiting completion, keyed by
-        # request_id. Mutated by writer (submit) and main thread
-        # (``_pop_done_transfers``); guarded by
+        # request_id. Mutated by the writer (submit, ``_pop_done_transfers``)
+        # and by the main thread (shutdown); guarded by
         # ``_sending_transfers_lock``.
         self._sending_transfers = defaultdict[ReqId, list[TransferHandle]](list)
         self._send_failures: set[ReqId] = set()
@@ -130,6 +177,11 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self._reg_send_inbox: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
         self._finished_blocks_inbox: queue.Queue[tuple[str, BlockIds]] = queue.Queue()
         self._pending_completion_notifs: queue.Queue[bytes] = queue.Queue()
+        # Writer → main thread: (done, failed) requests from the writer's
+        # ``_pop_done_transfers`` of ``_sending_transfers``.
+        self._finished_pushes: queue.Queue[tuple[set[ReqId], set[ReqId]]] = (
+            queue.Queue()
+        )
         # Main thread → writer: req_ids whose lease has expired or whose
         # WRITE has completed. Writer drops them from
         # ``_push_finished_blocks`` so an unmatched entry doesn't keep the
@@ -140,8 +192,9 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         # Wake signal from engine main thread (start_load_kv / get_finished).
         # Writer self-polls at _PUSH_WRITER_POLL_INTERVAL_MS while it has
-        # active in-flight state; otherwise it blocks until signalled.
-        self._push_writer_wake = threading.Event()
+        # active in-flight state; otherwise it blocks until signalled or a
+        # WRITE finishes.
+        self._push_writer_wake = _FdEvent()
 
         self._push_writer_stop = threading.Event()
         self._push_writer_thread: threading.Thread | None = None
@@ -284,10 +337,19 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
     # --- Writer thread ------------------------------------------------- #
 
     def _push_writer_loop(self) -> None:
-        sleep_s = _PUSH_WRITER_POLL_INTERVAL_MS / 1000.0
+        wake_fd = self._push_writer_wake.fileno()
+        monitor_fd = self._xfer_monitor.fd()
+        poller = select.poll()
+        poller.register(wake_fd, select.POLLIN)
+        poller.register(monitor_fd, select.POLLIN)
+        writes_finished = False
 
         while not self._push_writer_stop.is_set():
             try:
+                # 0. Finished WRITEs: release them; report their requests.
+                if writes_finished or self._finished_writes:
+                    self._reap_finished_writes(writes_finished)
+
                 # 1. D registrations to send.
                 while True:
                     try:
@@ -337,15 +399,20 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                             self._pending_completion_notifs.put(notif)
             except Exception:
                 logger.exception("nixl-push-writer error; continuing")
+                # The error may have left the monitor readable: do not spin.
+                self._push_writer_stop.wait(_PUSH_WRITER_POLL_INTERVAL_MS / 1000.0)
 
-            # Self-poll only while there is no other wake source: P-side
-            # finished blocks waiting for a D PUSH_REG match. All other
-            # progress is event-driven (see module docstring).
-            if self._push_finished_blocks:
-                self._push_writer_stop.wait(timeout=sleep_s)
-            else:
-                self._push_writer_wake.wait()
+            # Sleep until woken or until a WRITE finishes. Self-poll only
+            # while there is no other wake source: P-side finished blocks
+            # waiting for a D PUSH_REG match, or a finished WRITE whose
+            # release failed. All other progress is event-driven (see module
+            # docstring).
+            self_poll = self._push_finished_blocks or self._finished_writes
+            timeout_ms = _PUSH_WRITER_POLL_INTERVAL_MS if self_poll else None
+            ready = {fd for fd, _ in poller.poll(timeout_ms)}
+            if wake_fd in ready:
                 self._push_writer_wake.clear()
+            writes_finished = monitor_fd in ready
 
     def _handle_push_reg_notif(self, notif: bytes) -> None:
         try:
@@ -818,7 +885,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 remote_block_descs_ids,
                 notif_msg=notif_id,
             )
-            self.nixl_wrapper.transfer(handle)
+            self.nixl_wrapper.transfer(handle, monitor=self._xfer_monitor)
             # Caller tracks the handle (atomically with the request's other
             # writes) so P can free blocks once all of them are done.
             return handle
@@ -885,6 +952,54 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             self._recving_transfers.setdefault(req_id, [])
         return set()
 
+    # --- WRITE completion (writer thread) ------------------------------ #
+
+    def _xfer_state(self, handle: int) -> str:
+        # The monitor reports a WRITE when it finishes; until then it is
+        # in progress.
+        state = self._finished_writes.pop(handle, "PROC")
+        if state != "ERR":
+            return state
+        # The monitor does not say why a WRITE failed; the status call raises
+        # the cause.
+        state = self.nixl_wrapper.check_xfer_state(handle)
+        if state == "PROC":
+            self._finished_writes[handle] = "ERR"
+        return state
+
+    def _try_release_xfer_handle(self, req_id: str, handle: int) -> bool:
+        if super()._try_release_xfer_handle(req_id, handle):
+            return True
+        # The monitor reports a WRITE once: the writer checks this one again.
+        self._finished_writes[handle] = "ERR"
+        return False
+
+    def _reap_finished_writes(self, signalled: bool) -> None:
+        """Release the finished WRITEs and report their requests.
+
+        Args:
+            signalled: Whether the monitor's descriptor is readable.
+
+        """
+        if signalled:
+            self._finished_writes.update(self._xfer_monitor.wait_any(timeout_ms=0))
+        # The main thread reads ``_sending_transfers`` and resets the stats.
+        with self._sending_transfers_lock:
+            done, failed = self._pop_done_transfers(self._sending_transfers)
+            if self._finished_writes:
+                # Keep the WRITEs to check again: tracked, but not released.
+                tracked = {h for hs in self._sending_transfers.values() for h in hs}
+                self._finished_writes = {
+                    h: s for h, s in self._finished_writes.items() if h in tracked
+                }
+        if done or failed:
+            self._finished_pushes.put((done, failed))
+
+    def get_kv_connector_stats(self) -> KVConnectorStats | None:
+        # The writer thread records the stats of finished WRITEs.
+        with self._sending_transfers_lock:
+            return super().get_kv_connector_stats()
+
     def get_transfer_results(self) -> KVConnectorTransferResults:
         # Engine main thread asking for completions: also wake the writer
         # so it gets a chance to drain NIXL notifs (heartbeats, completion
@@ -894,12 +1009,17 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         results = super().get_transfer_results()
         done_sending = results.finished_sending
 
-        # ``_pop_done_transfers`` mutates ``_sending_transfers``; the
-        # writer thread also appends to it, so guard the pop.
+        # Requests whose WRITEs the writer thread found finished and released.
+        done_pushing: set[str] = set()
+        failed_pushing: set[str] = set()
+        while True:
+            try:
+                done, failed = self._finished_pushes.get_nowait()
+            except queue.Empty:
+                break
+            done_pushing |= done
+            failed_pushing |= failed
         with self._sending_transfers_lock:
-            done_pushing, failed_pushing = self._pop_done_transfers(
-                self._sending_transfers
-            )
             for req_id in done_pushing:
                 self._inflight_pushes.pop(req_id, None)
             # Remember failures until the final sibling WRITE completes.

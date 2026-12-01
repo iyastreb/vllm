@@ -3741,6 +3741,10 @@ class NixlBaseConnectorWorker:
                     new_expiry,
                 )
 
+    def _xfer_state(self, handle: int) -> str:
+        """State of a posted transfer: "DONE", "PROC" or "ERR"."""
+        return self.nixl_wrapper.check_xfer_state(handle)
+
     def _pop_done_transfers(
         self, transfers: dict[str, list[int]]
     ) -> tuple[set[str], set[str]]:
@@ -3760,7 +3764,7 @@ class NixlBaseConnectorWorker:
             in_progress = []
             for handle in handles:
                 try:
-                    xfer_state = self.nixl_wrapper.check_xfer_state(handle)
+                    xfer_state = self._xfer_state(handle)
                     if xfer_state == "DONE":
                         res = self.nixl_wrapper.get_xfer_telemetry(handle)
                         self.xfer_stats.record_transfer(res)

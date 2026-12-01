@@ -46,6 +46,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
     NixlPushConnectorWorker,
+    _FdEvent,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
     NixlKVConnectorStats,
@@ -61,6 +62,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import KVConnectorOutput
 
 from .utils import (
+    FakeNixlCompletionMonitor,
     create_request,
     expand_strided_descs,
     make_nixl_push_scheduler,
@@ -358,11 +360,14 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._reg_send_inbox = queue.Queue()
         w._finished_blocks_inbox = queue.Queue()
         w._pending_completion_notifs = queue.Queue()
+        w._finished_pushes = queue.Queue()
         w._evict_finished_inbox = queue.Queue()
         w._deferred_push_inbox = queue.Queue()
-        w._push_writer_wake = threading.Event()
+        w._push_writer_wake = _FdEvent()
         w._push_writer_stop = threading.Event()
         w._push_writer_thread = None
+        w._xfer_monitor = FakeNixlCompletionMonitor()
+        w._finished_writes = {}
 
         # Base worker fields touched by start_load_kv / _get_new_notifs.
         w._recving_metadata = {}
@@ -952,10 +957,16 @@ def test_start_load_kv_skips_liveness_for_unconnected_engine(
 
 class TestPushWriterNotifs:
     @staticmethod
+    def _results(w):
+        # The writer thread reaps the finished WRITEs for the main thread.
+        w._reap_finished_writes(signalled=True)
+        return w.get_transfer_results()
+
+    @staticmethod
     def _step(w):
         # Leases are reaped in start_load_kv(), before this step's results.
         w._step_housekeeping()
-        return w.get_transfer_results()
+        return TestPushWriterNotifs._results(w)
 
     def test_get_new_notifs_processes_forwarded_completion_notif(self):
         """Non-PUSH_REG notifs forwarded by the writer thread are drained
@@ -1029,9 +1040,11 @@ class TestPushWriterNotifs:
         """
         w = self._pollable_worker()
         request_id = self._make_sending_req(w)
-        w.nixl_wrapper.check_xfer_state.side_effect = ["ERR", "DONE"]
+        w.nixl_wrapper.check_xfer_state.return_value = "ERR"
+        w._xfer_monitor.finish(101, "ERR")
+        w._xfer_monitor.finish(102)
 
-        results = w.get_transfer_results()
+        results = self._results(w)
 
         assert request_id not in results.finished_sending
         # Lease tracking is preserved so the watchdog can reschedule.
@@ -1049,21 +1062,22 @@ class TestPushWriterNotifs:
         w.pp_size = pp_size
         w._is_hma_required = is_hma
         request_id = self._make_sending_req(w)
-        w.nixl_wrapper.check_xfer_state.side_effect = ["DONE", "PROC", "DONE"]
+        w._xfer_monitor.finish(101)
 
-        results = w.get_transfer_results()
+        results = self._results(w)
 
         assert request_id not in results.finished_sending
         assert request_id in w._reqs_to_send
         assert w._sending_transfers[request_id] == [102]
         assert w._evict_finished_inbox.empty()
 
-        results = w.get_transfer_results()
+        w._xfer_monitor.finish(102)
+        results = self._results(w)
         assert results.finished_sending == {request_id}
         assert request_id not in w._reqs_to_send
         assert request_id not in w._reqs_to_process
         assert w._evict_finished_inbox.get_nowait() == request_id
-        assert w.get_transfer_results().finished_sending == set()
+        assert self._results(w).finished_sending == set()
         assert w._evict_finished_inbox.empty()
         assert w.nixl_wrapper.release_xfer_handle.call_count == 2
         assert isinstance(w.xfer_stats, MagicMock)
@@ -1074,10 +1088,12 @@ class TestPushWriterNotifs:
         """A later sibling completion must not turn a failed send into success."""
         w = self._pollable_worker()
         request_id = self._make_sending_req(w)
-        w.nixl_wrapper.check_xfer_state.side_effect = ["ERR", "PROC", sibling_state]
+        w.nixl_wrapper.check_xfer_state.return_value = "ERR"
+        w._xfer_monitor.finish(101, "ERR")
 
         assert self._step(w).finished_sending == set()
         assert w._sending_transfers[request_id] == [102]
+        w._xfer_monitor.finish(102, sibling_state)
         assert self._step(w).finished_sending == set()
         assert request_id not in w._sending_transfers
         assert request_id in w._reqs_to_send
@@ -1127,8 +1143,9 @@ class TestPushWriterNotifs:
         if handle is not None:
             w._sending_transfers[request_id].append(handle)
         w.nixl_wrapper.check_xfer_state.return_value = "DONE"
+        w._xfer_monitor.finish(102)
 
-        assert w.get_transfer_results().finished_sending == set()
+        assert self._results(w).finished_sending == set()
         assert request_id in w._reqs_to_send
         assert request_id not in w._sending_transfers
         assert w._evict_finished_inbox.empty()
@@ -1142,12 +1159,8 @@ class TestPushWriterNotifs:
         """
         w = self._pollable_worker()
         request_id = self._make_sending_req(w)
-        w.nixl_wrapper.check_xfer_state.side_effect = [
-            first_state,
-            "PROC",
-            "PROC",
-            "DONE",
-        ]
+        w.nixl_wrapper.check_xfer_state.return_value = "ERR"
+        w._xfer_monitor.finish(101, first_state)
         assert self._step(w).finished_sending == set()
 
         w.expected_consumer_notifications_by_req = {}
@@ -1157,6 +1170,7 @@ class TestPushWriterNotifs:
         assert request_id in w._reqs_to_send
         assert w._evict_finished_inbox.empty()
 
+        w._xfer_monitor.finish(102)
         reported = self._step(w).finished_sending
         if first_state == "ERR":
             # A failed WRITE is not success; the expired lease reclaims it.
@@ -1227,8 +1241,8 @@ class TestPushWriterNotifs:
         )
         assert w._engines_with_inflight_transfers() == {"decode-engine"}
 
-        w.nixl_wrapper.check_xfer_state.return_value = "DONE"
-        assert w.get_transfer_results().finished_sending == {request_id}
+        w._xfer_monitor.finish(101)
+        assert self._results(w).finished_sending == {request_id}
         assert w._engines_with_inflight_transfers() == set()
 
 
@@ -1444,6 +1458,9 @@ class TestPushWriterNegative:
         w._sending_transfers["req-failed"] = [17]
         w._reqs_to_send["req-failed"] = time.perf_counter() + 30
         w._reqs_to_process.add("req-failed")
+        w._xfer_monitor.finish(17, "ERR")
+        # The writer thread reaps the finished WRITEs for the main thread.
+        w._reap_finished_writes(signalled=True)
 
         with patch.object(
             NixlPushConnectorWorker.__mro__[1],

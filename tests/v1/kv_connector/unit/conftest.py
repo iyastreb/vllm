@@ -25,3 +25,15 @@ def _mock_cpu_backend_block_sizes(monkeypatch):
         "get_supported_kernel_block_sizes",
         staticmethod(lambda kv_cache_spec=None: [MultipleOf(16)]),
     )
+
+
+@pytest.fixture(autouse=True)
+def _fake_nixl_completion_monitor(monkeypatch):
+    """NIXL push workers post their WRITEs with a completion monitor. Fake it
+    wherever a test fakes the NIXL agent."""
+    from tests.v1.kv_connector.unit.utils import FakeNixlCompletionMonitor
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import push_worker
+
+    monkeypatch.setattr(
+        push_worker, "nixl_completion_monitor", FakeNixlCompletionMonitor
+    )
